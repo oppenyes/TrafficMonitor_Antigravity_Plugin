@@ -1,0 +1,12 @@
+*.dll
+*.exe
+*.o
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+build/
+dist/
+.vs/
+.vscode/
