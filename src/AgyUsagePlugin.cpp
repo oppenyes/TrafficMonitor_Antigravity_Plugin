@@ -1,5 +1,6 @@
 #define UNICODE
 #define _UNICODE
+#define _WIN32_WINNT 0x0A00
 #define WIN32_LEAN_AND_MEAN
 
 #include <windows.h>
@@ -150,6 +151,51 @@ std::wstring FindAgyExecutable() {
     return L"";
 }
 
+#ifndef PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE
+#define PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE 0x00020016
+#endif
+
+typedef HANDLE HPCON_T;
+typedef HRESULT (WINAPI *PFN_CreatePseudoConsole)(COORD, HANDLE, HANDLE, DWORD, HPCON_T*);
+typedef void (WINAPI *PFN_ClosePseudoConsole)(HPCON_T);
+
+std::string StripAnsiAndControls(const std::string& raw) {
+    std::string out;
+    out.reserve(raw.size());
+    for (size_t i = 0; i < raw.size(); ++i) {
+        unsigned char c = static_cast<unsigned char>(raw[i]);
+        if (c == 0x1B) {
+            if (i + 1 < raw.size() && raw[i + 1] == '[') {
+                // CSI sequence: ESC [ ... final byte 0x40..0x7E
+                i += 2;
+                while (i < raw.size()) {
+                    unsigned char fc = static_cast<unsigned char>(raw[i]);
+                    if (fc >= 0x40 && fc <= 0x7E) break;
+                    ++i;
+                }
+                continue;
+            }
+            if (i + 1 < raw.size() && raw[i + 1] == ']') {
+                // OSC sequence: ESC ] ... BEL (0x07) or ST (ESC \)
+                i += 2;
+                while (i < raw.size()) {
+                    if (raw[i] == '\x07') break;
+                    if (raw[i] == '\x1B' && i + 1 < raw.size() && raw[i + 1] == '\\') {
+                        ++i;
+                        break;
+                    }
+                    ++i;
+                }
+                continue;
+            }
+            continue;
+        }
+        if (c == '\r' || c == '\n') continue;
+        out.push_back(static_cast<char>(c));
+    }
+    return out;
+}
+
 bool RunAgyUsageJson(std::string& stdout_data, std::wstring& err_msg) {
     stdout_data.clear();
     std::wstring agy_path = FindAgyExecutable();
@@ -158,11 +204,130 @@ bool RunAgyUsageJson(std::string& stdout_data, std::wstring& err_msg) {
         return false;
     }
 
+    std::wstring cmd = L"\"" + agy_path + L"\" usage --json";
+    std::vector<wchar_t> cmd_buf(cmd.begin(), cmd.end());
+    cmd_buf.push_back(L'\0');
+
+    // Prefer ConPTY (Windows 10 1809+): gives agy.exe and any child console processes
+    // (such as MCP node.exe servers) an invisible pseudo-console so Windows Terminal / conhost
+    // never flashes a visible window on the user's desktop.
+    HMODULE hK32 = GetModuleHandleW(L"kernel32.dll");
+    auto pCreatePC = hK32 ? reinterpret_cast<PFN_CreatePseudoConsole>(GetProcAddress(hK32, "CreatePseudoConsole")) : nullptr;
+    auto pClosePC = hK32 ? reinterpret_cast<PFN_ClosePseudoConsole>(GetProcAddress(hK32, "ClosePseudoConsole")) : nullptr;
+
+    if (pCreatePC && pClosePC) {
+        HANDLE hPipeInRead = nullptr, hPipeInWrite = nullptr;
+        HANDLE hPipeOutRead = nullptr, hPipeOutWrite = nullptr;
+        if (CreatePipe(&hPipeInRead, &hPipeInWrite, nullptr, 0) &&
+            CreatePipe(&hPipeOutRead, &hPipeOutWrite, nullptr, 0)) {
+
+            COORD size{ 240, 40 };
+            HPCON_T hPC = nullptr;
+            if (SUCCEEDED(pCreatePC(size, hPipeInRead, hPipeOutWrite, 0, &hPC)) && hPC) {
+                CloseHandle(hPipeInRead);
+                CloseHandle(hPipeOutWrite);
+
+                SIZE_T attrSize = 0;
+                InitializeProcThreadAttributeList(nullptr, 1, 0, &attrSize);
+                std::vector<BYTE> attrBuf(attrSize);
+                auto* attrList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attrBuf.data());
+                if (InitializeProcThreadAttributeList(attrList, 1, 0, &attrSize) &&
+                    UpdateProcThreadAttribute(attrList, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+                                              hPC, sizeof(HPCON_T), nullptr, nullptr)) {
+
+                    STARTUPINFOEXW si{};
+                    si.StartupInfo.cb = sizeof(STARTUPINFOEXW);
+                    si.lpAttributeList = attrList;
+
+                    PROCESS_INFORMATION pi{};
+                    BOOL ok = CreateProcessW(
+                        nullptr, cmd_buf.data(), nullptr, nullptr, FALSE,
+                        EXTENDED_STARTUPINFO_PRESENT, nullptr, nullptr, &si.StartupInfo, &pi
+                    );
+
+                    if (!ok) {
+                        DeleteProcThreadAttributeList(attrList);
+                        pClosePC(hPC);
+                        CloseHandle(hPipeInWrite);
+                        CloseHandle(hPipeOutRead);
+                        err_msg = L"启动 agy.exe 失败";
+                        return false;
+                    }
+
+                    std::string raw_out;
+                    char buf[4096];
+                    DWORD avail = 0, bytes_read = 0;
+                    DWORD start_tick = GetTickCount();
+                    for (;;) {
+                        while (PeekNamedPipe(hPipeOutRead, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
+                            if (ReadFile(hPipeOutRead, buf, sizeof(buf), &bytes_read, nullptr) && bytes_read > 0) {
+                                raw_out.append(buf, bytes_read);
+                            } else {
+                                break;
+                            }
+                        }
+                        if (WaitForSingleObject(pi.hProcess, 40) == WAIT_OBJECT_0) {
+                            Sleep(80);
+                            while (PeekNamedPipe(hPipeOutRead, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
+                                if (ReadFile(hPipeOutRead, buf, sizeof(buf), &bytes_read, nullptr) && bytes_read > 0) {
+                                    raw_out.append(buf, bytes_read);
+                                } else {
+                                    break;
+                                }
+                            }
+                            break;
+                        }
+                        if (GetTickCount() - start_tick > 15000) {
+                            TerminateProcess(pi.hProcess, 1);
+                            DeleteProcThreadAttributeList(attrList);
+                            pClosePC(hPC);
+                            CloseHandle(hPipeInWrite);
+                            CloseHandle(hPipeOutRead);
+                            CloseHandle(pi.hProcess);
+                            CloseHandle(pi.hThread);
+                            err_msg = L"查询超时 (>15s)";
+                            return false;
+                        }
+                    }
+
+                    DWORD exit_code = 1;
+                    GetExitCodeProcess(pi.hProcess, &exit_code);
+                    DeleteProcThreadAttributeList(attrList);
+                    pClosePC(hPC);
+                    CloseHandle(hPipeInWrite);
+                    CloseHandle(hPipeOutRead);
+                    CloseHandle(pi.hProcess);
+                    CloseHandle(pi.hThread);
+
+                    stdout_data = StripAnsiAndControls(raw_out);
+                    if (exit_code != 0) {
+                        err_msg = L"agy 返回错误码";
+                        return false;
+                    }
+                    return true;
+                }
+                DeleteProcThreadAttributeList(attrList);
+                pClosePC(hPC);
+                CloseHandle(hPipeInWrite);
+                CloseHandle(hPipeOutRead);
+            } else {
+                CloseHandle(hPipeInRead);
+                CloseHandle(hPipeInWrite);
+                CloseHandle(hPipeOutRead);
+                CloseHandle(hPipeOutWrite);
+            }
+        } else {
+            if (hPipeInRead) CloseHandle(hPipeInRead);
+            if (hPipeInWrite) CloseHandle(hPipeInWrite);
+            if (hPipeOutRead) CloseHandle(hPipeOutRead);
+            if (hPipeOutWrite) CloseHandle(hPipeOutWrite);
+        }
+    }
+
+    // Fallback for older Windows without ConPTY
     SECURITY_ATTRIBUTES sa{};
     sa.nLength = sizeof(sa);
     sa.bInheritHandle = TRUE;
-    sa.lpSecurityDescriptor = nullptr;
-
     HANDLE hReadPipe = nullptr, hWritePipe = nullptr;
     if (!CreatePipe(&hReadPipe, &hWritePipe, &sa, 0)) {
         err_msg = L"创建管道失败";
@@ -176,27 +341,13 @@ bool RunAgyUsageJson(std::string& stdout_data, std::wstring& err_msg) {
     si.wShowWindow = SW_HIDE;
     si.hStdOutput = hWritePipe;
     si.hStdError = hWritePipe;
-    si.hStdInput = nullptr;
 
     PROCESS_INFORMATION pi{};
-    std::wstring cmd = L"\"" + agy_path + L"\" usage --json";
-    std::vector<wchar_t> cmd_buf(cmd.begin(), cmd.end());
-    cmd_buf.push_back(L'\0');
-
     BOOL ok = CreateProcessW(
-        nullptr,
-        cmd_buf.data(),
-        nullptr,
-        nullptr,
-        TRUE,
-        CREATE_NO_WINDOW,
-        nullptr,
-        nullptr,
-        &si,
-        &pi
+        nullptr, cmd_buf.data(), nullptr, nullptr, TRUE,
+        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi
     );
-
-    CloseHandle(hWritePipe); // parent closes write end
+    CloseHandle(hWritePipe);
 
     if (!ok) {
         CloseHandle(hReadPipe);
@@ -204,11 +355,9 @@ bool RunAgyUsageJson(std::string& stdout_data, std::wstring& err_msg) {
         return false;
     }
 
-    // Read stdout with 15s timeout guard
     DWORD start_tick = GetTickCount();
     char buf[4096];
-    DWORD avail = 0;
-    DWORD bytes_read = 0;
+    DWORD avail = 0, bytes_read = 0;
     for (;;) {
         if (PeekNamedPipe(hReadPipe, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
             if (ReadFile(hReadPipe, buf, sizeof(buf), &bytes_read, nullptr) && bytes_read > 0) {
@@ -216,9 +365,7 @@ bool RunAgyUsageJson(std::string& stdout_data, std::wstring& err_msg) {
                 continue;
             }
         }
-        DWORD wait_res = WaitForSingleObject(pi.hProcess, 50);
-        if (wait_res == WAIT_OBJECT_0) {
-            // Drain remaining bytes
+        if (WaitForSingleObject(pi.hProcess, 50) == WAIT_OBJECT_0) {
             while (ReadFile(hReadPipe, buf, sizeof(buf), &bytes_read, nullptr) && bytes_read > 0) {
                 stdout_data.append(buf, bytes_read);
             }
@@ -390,7 +537,7 @@ public:
             case TMI_DESCRIPTION: return L"通过官方 agy CLI 查询并显示 Google Antigravity (Gemini / Claude / GPT) 剩余额度。";
             case TMI_AUTHOR:      return L"Antigravity Assistant";
             case TMI_COPYRIGHT:   return L"MIT";
-            case TMI_VERSION:     return L"1.0.0";
+            case TMI_VERSION:     return L"1.0.1";
             case TMI_URL:         return L"https://antigravity.google";
             default:              return L"";
         }
