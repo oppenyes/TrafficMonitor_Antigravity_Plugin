@@ -235,8 +235,25 @@ bool RunAgyUsageJson(std::string& stdout_data, std::wstring& err_msg) {
                     UpdateProcThreadAttribute(attrList, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
                                               hPC, sizeof(HPCON_T), nullptr, nullptr)) {
 
+                    wchar_t desk_name[] = L"AgyUsageHiddenDesk";
+                    HDESK hDesk = CreateDesktopW(
+                        desk_name, nullptr, nullptr, 0,
+                        DESKTOP_CREATEWINDOW | DESKTOP_WRITEOBJECTS | DESKTOP_READOBJECTS | DESKTOP_SWITCHDESKTOP | GENERIC_ALL,
+                        nullptr
+                    );
+
+                    HANDLE hJob = CreateJobObjectW(nullptr, nullptr);
+                    if (hJob) {
+                        JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli{};
+                        jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                        SetInformationJobObject(hJob, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
+                    }
+
                     STARTUPINFOEXW si{};
                     si.StartupInfo.cb = sizeof(STARTUPINFOEXW);
+                    si.StartupInfo.dwFlags = STARTF_USESHOWWINDOW;
+                    si.StartupInfo.wShowWindow = SW_HIDE;
+                    if (hDesk) si.StartupInfo.lpDesktop = desk_name;
                     si.lpAttributeList = attrList;
 
                     PROCESS_INFORMATION pi{};
@@ -246,6 +263,8 @@ bool RunAgyUsageJson(std::string& stdout_data, std::wstring& err_msg) {
                     );
 
                     if (!ok) {
+                        if (hJob) CloseHandle(hJob);
+                        if (hDesk) CloseDesktop(hDesk);
                         DeleteProcThreadAttributeList(attrList);
                         pClosePC(hPC);
                         CloseHandle(hPipeInWrite);
@@ -253,6 +272,8 @@ bool RunAgyUsageJson(std::string& stdout_data, std::wstring& err_msg) {
                         err_msg = L"启动 agy.exe 失败";
                         return false;
                     }
+
+                    if (hJob) AssignProcessToJobObject(hJob, pi.hProcess);
 
                     std::string raw_out;
                     char buf[4096];
@@ -279,12 +300,14 @@ bool RunAgyUsageJson(std::string& stdout_data, std::wstring& err_msg) {
                         }
                         if (GetTickCount() - start_tick > 15000) {
                             TerminateProcess(pi.hProcess, 1);
+                            if (hJob) CloseHandle(hJob);
                             DeleteProcThreadAttributeList(attrList);
                             pClosePC(hPC);
                             CloseHandle(hPipeInWrite);
                             CloseHandle(hPipeOutRead);
                             CloseHandle(pi.hProcess);
                             CloseHandle(pi.hThread);
+                            if (hDesk) CloseDesktop(hDesk);
                             err_msg = L"查询超时 (>15s)";
                             return false;
                         }
@@ -292,12 +315,14 @@ bool RunAgyUsageJson(std::string& stdout_data, std::wstring& err_msg) {
 
                     DWORD exit_code = 1;
                     GetExitCodeProcess(pi.hProcess, &exit_code);
+                    if (hJob) CloseHandle(hJob);
                     DeleteProcThreadAttributeList(attrList);
                     pClosePC(hPC);
                     CloseHandle(hPipeInWrite);
                     CloseHandle(hPipeOutRead);
                     CloseHandle(pi.hProcess);
                     CloseHandle(pi.hThread);
+                    if (hDesk) CloseDesktop(hDesk);
 
                     stdout_data = StripAnsiAndControls(raw_out);
                     if (exit_code != 0) {
@@ -537,7 +562,7 @@ public:
             case TMI_DESCRIPTION: return L"通过官方 agy CLI 查询并显示 Google Antigravity (Gemini / Claude / GPT) 剩余额度。";
             case TMI_AUTHOR:      return L"Antigravity Assistant";
             case TMI_COPYRIGHT:   return L"MIT";
-            case TMI_VERSION:     return L"1.0.1";
+            case TMI_VERSION:     return L"1.0.2";
             case TMI_URL:         return L"https://antigravity.google";
             default:              return L"";
         }
