@@ -562,7 +562,7 @@ public:
             case TMI_DESCRIPTION: return L"通过官方 agy CLI 查询并显示 Google Antigravity (Gemini / Claude / GPT) 剩余额度。";
             case TMI_AUTHOR:      return L"Antigravity Assistant";
             case TMI_COPYRIGHT:   return L"MIT";
-            case TMI_VERSION:     return L"1.0.2";
+            case TMI_VERSION:     return L"1.0.3";
             case TMI_URL:         return L"https://antigravity.google";
             default:              return L"";
         }
